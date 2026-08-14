@@ -1,0 +1,8 @@
+{
+  "name": "oss-signature-v4-api-demo",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js"
+  }
+}

@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OSS Signature V4 API 分片上传</title>
+  <style>
+    body { max-width: 720px; margin: 40px auto; font: 16px system-ui; }
+    progress { width: 100%; margin: 16px 0; }
+    button { margin-right: 8px; }
+    .error { color: #c00; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>OSS Signature V4 API 分片上传</h1>
+  <input id="file" type="file" />
+  <button id="upload" disabled>上传</button>
+  <button id="abort" disabled>取消</button>
+  <progress id="progress" value="0" max="1"></progress>
+  <p id="status">请选择文件</p>
+  <p id="error" class="error"></p>
+
+  <script>
+    const partSize = 100 * 1024; // 100 KiB
+    const fileInput = document.querySelector('#file');
+    const uploadButton = document.querySelector('#upload');
+    const abortButton = document.querySelector('#abort');
+    const progress = document.querySelector('#progress');
+    const status = document.querySelector('#status');
+    const error = document.querySelector('#error');
+    let current;
+
+    fileInput.onchange = () => { uploadButton.disabled = !fileInput.files[0]; };
+
+    async function api(path, body) {
+      const response = await fetch(path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      return response.json();
+    }
+
+    async function uploadPart(file, taskId, uploadId, number, total) {
+      const signed = await api('/api/upload/sign-part', { taskId, uploadId, partNumber: number });
+      const start = (number - 1) * partSize;
+      const response = await fetch(signed.url, {
+        method: 'PUT',
+        headers: signed.headers,
+        body: file.slice(start, Math.min(start + partSize, file.size)),
+      });
+      if (!response.ok) throw new Error(`part ${number}: ${await response.text()}`);
+      const etag = response.headers.get('etag');
+      if (!etag) throw new Error(`part ${number}: OSS CORS 未暴露 ETag`);
+      progress.value = number / total;
+      status.textContent = `已完成 ${number}/${total} 个分片`;
+      return { number, etag };
+    }
+
+    uploadButton.onclick = async () => {
+      const file = fileInput.files[0];
+      if (!file) return;
+      uploadButton.disabled = true;
+      abortButton.disabled = false;
+      error.textContent = '';
+      progress.value = 0;
+
+      try {
+        const task = await api('/api/upload/init', { fileName: file.name, size: file.size });
+        current = task;
+
+        // 初始化请求也由服务端签名，但请求直接发给 OSS。
+        const initiated = await fetch(task.url, { method: 'POST', headers: task.headers });
+        if (!initiated.ok) throw new Error(await initiated.text());
+        const uploadId = new DOMParser().parseFromString(await initiated.text(), 'application/xml')
+          .querySelector('UploadId')?.textContent;
+        if (!uploadId) throw new Error('OSS 未返回 UploadId');
+        current.uploadId = uploadId;
+
+        const total = Math.ceil(file.size / partSize);
+        const parts = [];
+        for (let number = 1; number <= total; number += 1) {
+          parts.push(await uploadPart(file, task.taskId, uploadId, number, total));
+        }
+
+        const complete = await api('/api/upload/sign-complete', {
+          taskId: task.taskId, uploadId, parts,
+        });
+        const completed = await fetch(complete.url, {
+          method: 'POST', headers: complete.headers, body: complete.body,
+        });
+        if (!completed.ok) throw new Error(await completed.text());
+        status.textContent = `上传完成：${task.objectKey}`;
+      } catch (e) {
+        error.textContent = e.stack || e.message;
+        status.textContent = '上传失败';
+      } finally {
+        uploadButton.disabled = false;
+        abortButton.disabled = true;
+      }
+    };
+
+    abortButton.onclick = async () => {
+      if (!current?.uploadId) return;
+      try {
+        const signed = await api('/api/upload/sign-abort', {
+          taskId: current.taskId, uploadId: current.uploadId,
+        });
+        await fetch(signed.url, { method: 'DELETE', headers: signed.headers });
+        status.textContent = '已取消并清理 OSS 分片';
+      } catch (e) {
+        error.textContent = e.stack || e.message;
+      }
+    };
+  </script>
+</body>
+</html>
